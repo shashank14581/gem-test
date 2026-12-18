@@ -16,6 +16,28 @@ flask --app app run
 ```
 Open http://localhost:5000; use ADMIN_USERNAME and ADMIN_PASSWORD. Local HTTP requires COOKIE_SECURE=0; production MUST use HTTPS and COOKIE_SECURE=1. Keep database on a private persistent disk. Never use Flask dev server outside local testing.
 
+## Local demo on Windows (PowerShell)
+
+From the project directory, stop any running server with Ctrl+C, then:
+
+```powershell
+git pull origin main
+python -m pip install -r requirements.txt
+$env:SECRET_KEY = (python -c "import secrets; print(secrets.token_hex(32))")
+$env:ADMIN_USERNAME = "principal"
+$env:ADMIN_PASSWORD = "LocalPrincipal-2026!"
+$env:DEMO_PASSWORD = "LocalDemoOnly-2026!"
+$env:COOKIE_SECURE = "0"
+$env:LOCAL_DEMO = "1"
+python -m flask --app app init-db
+python -m flask --app app seed-demo
+python -m flask --app app run --host 127.0.0.1 --port 8000
+```
+
+Open http://127.0.0.1:8000. These example passwords are for synthetic data and loopback-only use. Passwords apply at first initialization; existing accounts keep their previous passwords. Demo mode uses instance/sanskar_demo.sqlite3 instead of the regular database. Open a private/incognito browser window to log in as demo.parent or demo.teacher with DEMO_PASSWORD while keeping the principal session in the normal window. Seed data includes one sample student per academic level and an ₹850 monthly invoice per student. In the parent account select the invoice, simulate a successful UPI payment, then refresh the principal dashboard to see the balance update and inspect the ledger. No bank transaction occurs. Test payments cannot affect the regular database. Localhost camera works on supported browsers with permission; testing from a separate phone requires a future HTTPS deployment.
+
+The supplied emblem is included as a compressed web asset; for the full-resolution original, put the PNG in instance/school-logo.png (ignored by Git). The design is inspired by Windows XP Silver, not an official Microsoft theme.
+
 ## Features
 - Admin provisions teacher/parent accounts and edits student names and class assignments.
 - Teachers record attendance for their assigned class; admin can record any class.
