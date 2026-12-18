@@ -63,6 +63,18 @@ def init_db():
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,ts TEXT,actor TEXT,action TEXT,target TEXT);
     CREATE TABLE IF NOT EXISTS attempts(key TEXT PRIMARY KEY,n INTEGER,until INTEGER);
     """)
+    # Additive migrations preserve existing SQLite databases.
+    for table,column,ddl in [
+        ("users","active","INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))"),
+        ("users","staff_type","TEXT NOT NULL DEFAULT 'teacher'"),
+        ("users","auth_version","INTEGER NOT NULL DEFAULT 0"),
+        ("students","active","INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))")]:
+        if column not in {r["name"] for r in rows("PRAGMA table_info("+table+")")}:
+            db().execute("ALTER TABLE "+table+" ADD COLUMN "+column+" "+ddl)
+    db().executescript("""
+    CREATE TABLE IF NOT EXISTS family_orders(id TEXT PRIMARY KEY,parent_id INTEGER NOT NULL REFERENCES users(id),amount INTEGER NOT NULL CHECK(amount>0),created TEXT NOT NULL,settled TEXT);
+    CREATE TABLE IF NOT EXISTS family_items(order_id TEXT REFERENCES family_orders(id),fee_id INTEGER REFERENCES fees(id),amount INTEGER NOT NULL CHECK(amount>0),PRIMARY KEY(order_id,fee_id));
+    """)
     username=os.getenv("ADMIN_USERNAME","principal").lower()
     if not one("SELECT id FROM users WHERE username=?",(username,)):
         pw=os.getenv("ADMIN_PASSWORD","")
@@ -87,6 +99,7 @@ def seed_demo():
           (admission,"Sample Student "+str(i),cls,parent if cls=="4" else None))
         sid=one("SELECT id FROM students WHERE admission=?",(admission,))["id"]
         db().execute("INSERT OR IGNORE INTO fees(student_id,month,amount) VALUES(?,?,?)",(sid,today()[:7],85000))
+    db().execute("UPDATE students SET parent_id=? WHERE admission IN ('SAMPLE-004','SAMPLE-007') AND parent_id IS NULL",(parent,))
     db().commit()
     print("Demo seeded; teacher demo.teacher and parent demo.parent use DEMO_PASSWORD on first setup.")
 
@@ -95,7 +108,9 @@ def before():
     if DEMO and request.remote_addr not in ("127.0.0.1","::1"):
         abort(403)
     g.user=None
-    if session.get("uid"): g.user=one("SELECT * FROM users WHERE id=?",(session["uid"],))
+    if session.get("uid"):
+        g.user=one("SELECT * FROM users WHERE id=? AND active=1 AND auth_version=?",(session["uid"],session.get("auth_version",0)))
+        if not g.user: session.clear()
     if "csrf" not in session: session["csrf"]=secrets.token_urlsafe(32)
     if request.method=="POST" and request.endpoint!="cashfree_webhook":
         if not hmac.compare_digest(session["csrf"],request.form.get("csrf","")): abort(403)
@@ -148,9 +163,9 @@ def login():
         db().execute("INSERT INTO attempts VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET n=excluded.n,until=excluded.until",(key,n,until))
         db().commit()
         u=one("SELECT * FROM users WHERE username=?",(username,))
-        if u and check_password_hash(u["password"],pw):
-            session.clear(); session["uid"]=u["id"]; session.permanent=True
-            g.user=u; audit("login"); db().commit()
+        if u and u["active"] and check_password_hash(u["password"],pw):
+            session.clear(); session["uid"]=u["id"]; session["auth_version"]=u["auth_version"]; session.permanent=True
+            g.user=u; db().execute("DELETE FROM attempts WHERE key=?",(key,)); audit("login"); db().commit()
             return redirect(url_for("home"))
         flash("Invalid login")
     return render_template("page.html",view="login")
@@ -163,12 +178,12 @@ def logout():
 def home():
     role=g.user["role"]; data={}
     if role=="admin":
-        data=dict(students=rows("SELECT s.*,a.status FROM students s LEFT JOIN attendance a ON a.student_id=s.id AND a.day=? ORDER BY s.class,s.name",(today(),)),users=rows("SELECT id,username,name,role,class FROM users ORDER BY name"),
+        data=dict(students=rows("SELECT s.*,a.status FROM students s LEFT JOIN attendance a ON a.student_id=s.id AND a.day=? ORDER BY s.class,s.name",(today(),)),users=rows("SELECT id,username,name,role,class,active,staff_type FROM users ORDER BY active DESC,name"),
           fees=rows("SELECT f.*,s.name,s.class,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel IN ('CASH',CASE WHEN "+str(int(DEMO))+" THEN 'TEST' ELSE 'CASH' END)),0) paid FROM fees f JOIN students s ON s.id=f.student_id ORDER BY month DESC"),
           events=rows("SELECT e.id,e.ts,e.kind,e.photo IS NOT NULL has_photo,u.name FROM staff_events e JOIN users u ON u.id=e.user_id WHERE day=? ORDER BY ts",(today(),)),
           logs=rows("SELECT * FROM audit ORDER BY id DESC LIMIT 20"))
     elif role=="teacher":
-        data=dict(students=rows("SELECT s.*,a.status FROM students s LEFT JOIN attendance a ON a.student_id=s.id AND a.day=? WHERE s.class=? ORDER BY name",(today(),g.user["class"])),
+        data=dict(students=rows("SELECT s.*,a.status FROM students s LEFT JOIN attendance a ON a.student_id=s.id AND a.day=? WHERE s.class=? AND s.active=1 ORDER BY name",(today(),g.user["class"])),
           events=rows("SELECT ts,kind FROM staff_events WHERE user_id=? AND day=?",(g.user["id"],today())))
     else:
         data=dict(fees=rows("SELECT f.*,s.name,s.class,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel IN ('CASH',CASE WHEN "+str(int(DEMO))+" THEN 'TEST' ELSE 'CASH' END)),0) paid,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel='TEST'),0) tested FROM fees f JOIN students s ON s.id=f.student_id WHERE s.parent_id=? ORDER BY month DESC",(g.user["id"],)))
@@ -185,14 +200,16 @@ def api_session():
 @roles("admin")
 def users():
     role=field("role")
-    if role not in ("teacher","parent"): abort(400)
+    if role not in ("teacher","parent","staff"): abort(400)
+    staff_type="staff" if role=="staff" else "teacher"
+    role="teacher" if role=="staff" else role
     username=field("username",80).lower(); pw=field("password",256); name=field("name")
     if not re.fullmatch(r"[a-z0-9_.-]{3,80}",username) or len(pw)<14: abort(400)
-    c=klass() if role=="teacher" else None
+    c=klass() if role=="teacher" and staff_type=="teacher" else None
     phone=request.form.get("phone","").strip()
     if role=="parent" and not re.fullmatch(r"[0-9]{10}",phone): abort(400)
     try:
-        db().execute("INSERT INTO users(username,password,role,name,class,phone) VALUES(?,?,?,?,?,?)",(username,generate_password_hash(pw),role,name,c,phone))
+        db().execute("INSERT INTO users(username,password,role,name,class,phone,staff_type) VALUES(?,?,?,?,?,?,?)",(username,generate_password_hash(pw),role,name,c,phone,staff_type))
         audit("create user",username); db().commit()
     except sqlite3.IntegrityError: db().rollback(); flash("Username already exists")
     return redirect(url_for("home"))
@@ -201,15 +218,36 @@ def users():
 def students():
     admission=field("admission",40); name=field("name"); c=klass()
     parent=request.form.get("parent_id") or None
-    if parent and not one("SELECT id FROM users WHERE id=? AND role='parent'",(parent,)): abort(400)
+    if parent and not one("SELECT id FROM users WHERE id=? AND role='parent' AND active=1",(parent,)): abort(400)
     db().execute("INSERT INTO students(admission,name,class,parent_id) VALUES(?,?,?,?) ON CONFLICT(admission) DO UPDATE SET name=excluded.name,class=excluded.class,parent_id=excluded.parent_id",(admission,name,c,parent))
     audit("upsert student",admission); db().commit(); return redirect(url_for("home"))
+@app.post("/students/<int:sid>/status")
+@roles("admin")
+def student_status(sid):
+    value=field("active")
+    if value not in ("0","1"): abort(400)
+    db().execute("BEGIN IMMEDIATE")
+    if not one("SELECT id FROM students WHERE id=?",(sid,)): abort(404)
+    db().execute("UPDATE students SET active=? WHERE id=?",(int(value),sid))
+    audit("student restored" if value=="1" else "student archived",sid)
+    db().commit(); return redirect(url_for("home"))
+@app.post("/users/<int:uid>/status")
+@roles("admin")
+def user_status(uid):
+    value=field("active")
+    if value not in ("0","1"): abort(400)
+    db().execute("BEGIN IMMEDIATE")
+    if not one("SELECT id FROM users WHERE id=? AND role IN ('teacher','parent')",(uid,)): abort(404)
+    db().execute("UPDATE users SET active=?,auth_version=auth_version+1 WHERE id=?",(int(value),uid))
+    audit("account restored" if value=="1" else "account archived",uid)
+    db().commit(); return redirect(url_for("home"))
 @app.post("/attendance")
 @roles("admin","teacher")
 def attendance():
     sid=field("student_id"); status=field("status")
     s=one("SELECT * FROM students WHERE id=?",(sid,))
     if not s: abort(404)
+    if not s["active"]: abort(409)
     if g.user["role"]=="teacher" and s["class"]!=g.user["class"]: abort(403)
     if status not in ("Present","Absent","Leave"): abort(400)
     db().execute("INSERT INTO attendance VALUES(?,?,?) ON CONFLICT(student_id,day) DO UPDATE SET status=excluded.status",(sid,today(),status))
@@ -222,7 +260,7 @@ def staff():
     uid=g.user["id"]; photo=None
     if g.user["role"]=="admin":
         uid=field("teacher_id")
-        if not one("SELECT id FROM users WHERE id=? AND role='teacher'",(uid,)): abort(400)
+        if not one("SELECT id FROM users WHERE id=? AND role='teacher' AND active=1",(uid,)): abort(400)
         field("reason",200)
     else:
         try:
@@ -249,7 +287,7 @@ def photo(eid):
 @roles("admin")
 def fees():
     sid=field("student_id"); month=field("month",7); amount=money(field("amount"))
-    if not re.fullmatch(r"20[0-9]{2}-(0[1-9]|1[0-2])",month) or not one("SELECT id FROM students WHERE id=?",(sid,)): abort(400)
+    if not re.fullmatch(r"20[0-9]{2}-(0[1-9]|1[0-2])",month) or not one("SELECT id FROM students WHERE id=? AND active=1",(sid,)): abort(400)
     try:
         db().execute("INSERT INTO fees(student_id,month,amount) VALUES(?,?,?)",(sid,month,amount)); audit("create fee",sid); db().commit()
     except sqlite3.IntegrityError: db().rollback(); flash("Invoice already exists")
@@ -304,6 +342,65 @@ def checkout(fid):
     if not result.get("payment_session_id"): abort(502)
     db().execute("UPDATE orders SET session_id=? WHERE id=?",(result["payment_session_id"],oid)); db().commit()
     return render_template("page.html",view="checkout",payment_session=result["payment_session_id"])
+def invoice_due(fid):
+    f=fee_access(fid)
+    paid=one("SELECT COALESCE(SUM(amount),0) n FROM payments WHERE fee_id=? AND channel IN ('CASH','TEST')",(fid,))["n"]
+    return f,f["amount"]-paid
+@app.post("/family/checkout")
+@roles("parent")
+def family_checkout():
+    if not DEMO: abort(503)
+    try:
+        ids=list(dict.fromkeys(int(x) for x in request.form.getlist("fee_ids")))
+    except ValueError: abort(400)
+    if not ids or len(ids)>100: abort(400)
+    db().execute("BEGIN IMMEDIATE")
+    items=[]
+    for fid in ids:
+        f,due=invoice_due(fid)
+        if due<=0: abort(409)
+        items.append(dict(id=fid,name=f["name"],month=f["month"],amount=due))
+    oid="family_"+secrets.token_hex(16)
+    total=sum(x["amount"] for x in items)
+    db().execute("INSERT INTO family_orders(id,parent_id,amount,created) VALUES(?,?,?,?)",(oid,g.user["id"],total,now()))
+    db().executemany("INSERT INTO family_items VALUES(?,?,?)",[(oid,x["id"],x["amount"]) for x in items])
+    db().commit()
+    return render_template("page.html",view="family_checkout",order_id=oid,items=items,amount=total)
+@app.post("/family/confirm/<oid>")
+@roles("parent")
+def family_confirm(oid):
+    if not DEMO: abort(404)
+    db().execute("BEGIN IMMEDIATE")
+    order=one("SELECT * FROM family_orders WHERE id=? AND parent_id=?",(oid,g.user["id"]))
+    if not order: abort(404)
+    if order["settled"]:
+        db().rollback(); return redirect(url_for("family_receipt",oid=oid))
+    items=rows("SELECT * FROM family_items WHERE order_id=?",(oid,))
+    if not items or sum(i["amount"] for i in items)!=order["amount"]: abort(409)
+    for i in items:
+        f,due=invoice_due(i["fee_id"])
+        if due!=i["amount"]: abort(409)
+    stamp=now()
+    for i in items:
+        db().execute("INSERT INTO payments(fee_id,amount,channel,reference,ts) VALUES(?,?,?,?,?)",
+          (i["fee_id"],i["amount"],"TEST","FAMILY-"+oid+"-"+str(i["fee_id"]),stamp))
+    db().execute("UPDATE family_orders SET settled=? WHERE id=?",(stamp,oid))
+    audit("family payment settled",oid); db().commit()
+    return redirect(url_for("family_receipt",oid=oid))
+@app.get("/family/receipt/<oid>")
+@roles("admin","parent")
+def family_receipt(oid):
+    if not DEMO: abort(404)
+    order=one("SELECT * FROM family_orders WHERE id=? AND settled IS NOT NULL",(oid,))
+    if not order: abort(404)
+    if g.user["role"]=="parent" and order["parent_id"]!=g.user["id"]: abort(403)
+    items=rows("SELECT i.*,s.name,s.class,f.month FROM family_items i JOIN fees f ON f.id=i.fee_id JOIN students s ON s.id=f.student_id WHERE i.order_id=?",(oid,))
+    return render_template("page.html",view="family_receipt",order=order,items=items)
+@app.get("/api/fee-summary")
+@roles("admin")
+def fee_summary():
+    result=rows("SELECT f.id, f.amount,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel IN ('CASH',CASE WHEN ? THEN 'TEST' ELSE 'CASH' END)),0) paid FROM fees f",(int(DEMO),))
+    return jsonify(fees=[dict(r) for r in result])
 @app.post("/demo/confirm/<oid>")
 @roles("parent")
 def demo_confirm(oid):
