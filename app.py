@@ -19,7 +19,19 @@ app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE","1")=="1",
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8), MAX_CONTENT_LENGTH=3*1024*1024)
 CLASSES=["Nursery","LKG","UKG"]+[str(x) for x in range(1,9)]
+DEMO=os.getenv("LOCAL_DEMO","0")=="1"
 DB=os.getenv("DATABASE_PATH","instance/sanskar.sqlite3")
+if DEMO:
+    DB=str(Path("instance/sanskar_demo.sqlite3").resolve())
+app.jinja_env.globals["local_demo"]=DEMO
+@app.get("/school-logo")
+def school_logo():
+    custom=Path("instance/school-logo.png")
+    if custom.is_file():
+        return send_file(custom.resolve(),mimetype="image/png")
+    raw=base64.b64decode(Path(app.root_path,"static","logo.b64").read_text().strip())
+    return send_file(io.BytesIO(raw),mimetype="image/webp")
+
 TZ=ZoneInfo("Asia/Kolkata")
 def now(): return datetime.now(TZ).isoformat(timespec="seconds")
 def today(): return datetime.now(TZ).date().isoformat()
@@ -58,8 +70,30 @@ def init_db():
         db().execute("INSERT INTO users(username,password,role,name) VALUES(?,?,?,?)",(username,generate_password_hash(pw),"admin","Principal"))
     db().commit()
     print("Database initialized")
+@app.cli.command("seed-demo")
+def seed_demo():
+    if not DEMO: raise RuntimeError("Set LOCAL_DEMO=1; seed is restricted to the separate demo database")
+    password=os.getenv("DEMO_PASSWORD","")
+    if len(password)<14: raise RuntimeError("Set DEMO_PASSWORD to at least 14 characters")
+    for username,role,name,cls,phone in [
+        ("demo.teacher","teacher","Demo Teacher","4",None),
+        ("demo.parent","parent","Demo Parent",None,"9999999999")]:
+        db().execute("INSERT OR IGNORE INTO users(username,password,role,name,class,phone) VALUES(?,?,?,?,?,?)",
+          (username,generate_password_hash(password),role,name,cls,phone))
+    parent=one("SELECT id FROM users WHERE username='demo.parent'")["id"]
+    for i,cls in enumerate(CLASSES,1):
+        admission="SAMPLE-"+str(i).zfill(3)
+        db().execute("INSERT OR IGNORE INTO students(admission,name,class,parent_id) VALUES(?,?,?,?)",
+          (admission,"Sample Student "+str(i),cls,parent if cls=="4" else None))
+        sid=one("SELECT id FROM students WHERE admission=?",(admission,))["id"]
+        db().execute("INSERT OR IGNORE INTO fees(student_id,month,amount) VALUES(?,?,?)",(sid,today()[:7],85000))
+    db().commit()
+    print("Demo seeded; teacher demo.teacher and parent demo.parent use DEMO_PASSWORD on first setup.")
+
 @app.before_request
 def before():
+    if DEMO and request.remote_addr not in ("127.0.0.1","::1"):
+        abort(403)
     g.user=None
     if session.get("uid"): g.user=one("SELECT * FROM users WHERE id=?",(session["uid"],))
     if "csrf" not in session: session["csrf"]=secrets.token_urlsafe(32)
@@ -130,14 +164,14 @@ def home():
     role=g.user["role"]; data={}
     if role=="admin":
         data=dict(students=rows("SELECT s.*,a.status FROM students s LEFT JOIN attendance a ON a.student_id=s.id AND a.day=? ORDER BY s.class,s.name",(today(),)),users=rows("SELECT id,username,name,role,class FROM users ORDER BY name"),
-          fees=rows("SELECT f.*,s.name,s.class,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel='CASH'),0) paid FROM fees f JOIN students s ON s.id=f.student_id ORDER BY month DESC"),
+          fees=rows("SELECT f.*,s.name,s.class,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel IN ('CASH',CASE WHEN "+str(int(DEMO))+" THEN 'TEST' ELSE 'CASH' END)),0) paid FROM fees f JOIN students s ON s.id=f.student_id ORDER BY month DESC"),
           events=rows("SELECT e.id,e.ts,e.kind,e.photo IS NOT NULL has_photo,u.name FROM staff_events e JOIN users u ON u.id=e.user_id WHERE day=? ORDER BY ts",(today(),)),
           logs=rows("SELECT * FROM audit ORDER BY id DESC LIMIT 20"))
     elif role=="teacher":
         data=dict(students=rows("SELECT s.*,a.status FROM students s LEFT JOIN attendance a ON a.student_id=s.id AND a.day=? WHERE s.class=? ORDER BY name",(today(),g.user["class"])),
           events=rows("SELECT ts,kind FROM staff_events WHERE user_id=? AND day=?",(g.user["id"],today())))
     else:
-        data=dict(fees=rows("SELECT f.*,s.name,s.class,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel='CASH'),0) paid,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel='TEST'),0) tested FROM fees f JOIN students s ON s.id=f.student_id WHERE s.parent_id=? ORDER BY month DESC",(g.user["id"],)))
+        data=dict(fees=rows("SELECT f.*,s.name,s.class,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel IN ('CASH',CASE WHEN "+str(int(DEMO))+" THEN 'TEST' ELSE 'CASH' END)),0) paid,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel='TEST'),0) tested FROM fees f JOIN students s ON s.id=f.student_id WHERE s.parent_id=? ORDER BY month DESC",(g.user["id"],)))
     if request.accept_mimetypes.best=="application/json":
         return jsonify(role=role,name=g.user["name"],day=today(),classes=CLASSES,
             **{key:[dict(row) for row in value] for key,value in data.items()})
@@ -229,7 +263,7 @@ def fee_access(fid):
 @roles("admin")
 def cash(fid):
     db().execute("BEGIN IMMEDIATE"); f=fee_access(fid)
-    paid=one("SELECT COALESCE(SUM(amount),0) n FROM payments WHERE fee_id=? AND channel='CASH'",(fid,))["n"]
+    paid=one("SELECT COALESCE(SUM(amount),0) n FROM payments WHERE fee_id=? AND channel IN ('CASH',CASE WHEN "+str(int(DEMO))+" THEN 'TEST' ELSE 'CASH' END)",(fid,))["n"]
     amount=money(field("amount"))
     if amount>f["amount"]-paid: db().rollback(); abort(400)
     db().execute("INSERT INTO payments(fee_id,amount,channel,reference,ts) VALUES(?,?,?,?,?)",(fid,amount,"CASH","SV-"+secrets.token_hex(12),now()))
@@ -251,7 +285,18 @@ def cf(method,path,**kw):
 @app.post("/checkout/<int:fid>")
 @roles("parent")
 def checkout(fid):
-    f=fee_access(fid); base=os.getenv("PUBLIC_BASE_URL","").rstrip("/")
+    f=fee_access(fid)
+    if DEMO:
+        db().execute("BEGIN IMMEDIATE")
+        paid=one("SELECT COALESCE(SUM(amount),0) n FROM payments WHERE fee_id=? AND channel IN ('CASH','TEST')",(fid,))["n"]
+        due=f["amount"]-paid
+        if due<=0:
+            db().rollback(); flash("Demo invoice already settled"); return redirect(url_for("home"))
+        oid="local_"+secrets.token_hex(16)
+        db().execute("INSERT INTO orders(id,fee_id,amount) VALUES(?,?,?)",(oid,fid,due))
+        db().commit()
+        return render_template("page.html",view="local_checkout",order_id=oid,amount=due,fee=f)
+    base=os.getenv("PUBLIC_BASE_URL","").rstrip("/")
     if not base.startswith("https://"): abort(503)
     oid="sv_"+secrets.token_hex(16)
     db().execute("INSERT INTO orders(id,fee_id,amount) VALUES(?,?,?)",(oid,fid,f["amount"])); db().commit()
@@ -259,8 +304,28 @@ def checkout(fid):
     if not result.get("payment_session_id"): abort(502)
     db().execute("UPDATE orders SET session_id=? WHERE id=?",(result["payment_session_id"],oid)); db().commit()
     return render_template("page.html",view="checkout",payment_session=result["payment_session_id"])
+@app.post("/demo/confirm/<oid>")
+@roles("parent")
+def demo_confirm(oid):
+    if not DEMO or not oid.startswith("local_"): abort(404)
+    db().execute("BEGIN IMMEDIATE")
+    order=one("SELECT * FROM orders WHERE id=?",(oid,))
+    if not order: abort(404)
+    f=fee_access(order["fee_id"])
+    ref="DEMO-"+oid
+    if one("SELECT id FROM payments WHERE reference=?",(ref,)):
+        db().rollback(); return redirect(url_for("receipt",fid=f["id"]))
+    paid=one("SELECT COALESCE(SUM(amount),0) n FROM payments WHERE fee_id=? AND channel IN ('CASH','TEST')",(f["id"],))["n"]
+    if order["amount"]!=f["amount"]-paid:
+        db().rollback(); flash("Balance changed; start a new demo payment"); return redirect(url_for("home"))
+    db().execute("INSERT INTO payments(fee_id,amount,channel,reference,ts) VALUES(?,?,?,?,?)",
+      (f["id"],order["amount"],"TEST",ref,now()))
+    audit("local simulated payment confirmed",oid); db().commit()
+    flash("Simulated payment successful. Demo ledger updated automatically.")
+    return redirect(url_for("receipt",fid=f["id"]))
 @app.post("/webhook/cashfree")
 def cashfree_webhook():
+    if DEMO: abort(404)
     secret=os.getenv("CASHFREE_SECRET","")
     if not secret: abort(503)
     raw=request.get_data(); timestamp=request.headers.get("x-webhook-timestamp","")
