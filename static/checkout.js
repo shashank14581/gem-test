@@ -1,0 +1,1 @@
+document.querySelector('#checkout').addEventListener('click',()=>{Cashfree({mode:'sandbox'}).checkout({paymentSessionId:document.querySelector('#checkout').dataset.session,redirectTarget:'_self'});});
