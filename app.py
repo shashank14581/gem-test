@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 from pathlib import Path
 import requests
 from dotenv import load_dotenv
-from flask import Flask, g, session, request, redirect, url_for, abort, render_template, flash, send_file
+from flask import Flask, g, session, request, redirect, url_for, abort, render_template, flash, send_file, jsonify, get_flashed_messages
 from werkzeug.security import generate_password_hash, check_password_hash
 from PIL import Image, UnidentifiedImageError
 
@@ -138,7 +138,15 @@ def home():
           events=rows("SELECT ts,kind FROM staff_events WHERE user_id=? AND day=?",(g.user["id"],today())))
     else:
         data=dict(fees=rows("SELECT f.*,s.name,s.class,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel='CASH'),0) paid,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel='TEST'),0) tested FROM fees f JOIN students s ON s.id=f.student_id WHERE s.parent_id=? ORDER BY month DESC",(g.user["id"],)))
+    if request.accept_mimetypes.best=="application/json":
+        return jsonify(role=role,name=g.user["name"],day=today(),classes=CLASSES,
+            **{key:[dict(row) for row in value] for key,value in data.items()})
     return render_template("page.html",view=role,classes=CLASSES,day=today(),**data)
+@app.get("/api/session")
+def api_session():
+    return jsonify(csrf=session["csrf"],role=g.user["role"] if g.user else None,
+        messages=get_flashed_messages())
+
 @app.post("/users")
 @roles("admin")
 def users():
@@ -229,7 +237,11 @@ def cash(fid):
 @app.get("/receipt/<int:fid>")
 @roles("admin","parent")
 def receipt(fid):
-    return render_template("page.html",view="receipt",fee=fee_access(fid),payments=rows("SELECT * FROM payments WHERE fee_id=? ORDER BY id",(fid,)))
+    fee=fee_access(fid)
+    payments=rows("SELECT * FROM payments WHERE fee_id=? ORDER BY id",(fid,))
+    if request.accept_mimetypes.best=="application/json":
+        return jsonify(fee=dict(fee),payments=[dict(p) for p in payments])
+    return render_template("page.html",view="receipt",fee=fee,payments=payments)
 def cf(method,path,**kw):
     if not os.getenv("CASHFREE_APP_ID") or not os.getenv("CASHFREE_SECRET"): abort(503)
     try:
