@@ -129,7 +129,7 @@ def logout():
 def home():
     role=g.user["role"]; data={}
     if role=="admin":
-        data=dict(students=rows("SELECT * FROM students ORDER BY class,name"),users=rows("SELECT id,username,name,role,class FROM users ORDER BY name"),
+        data=dict(students=rows("SELECT s.*,a.status FROM students s LEFT JOIN attendance a ON a.student_id=s.id AND a.day=? ORDER BY s.class,s.name",(today(),)),users=rows("SELECT id,username,name,role,class FROM users ORDER BY name"),
           fees=rows("SELECT f.*,s.name,s.class,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel='CASH'),0) paid FROM fees f JOIN students s ON s.id=f.student_id ORDER BY month DESC"),
           events=rows("SELECT e.id,e.ts,e.kind,e.photo IS NOT NULL has_photo,u.name FROM staff_events e JOIN users u ON u.id=e.user_id WHERE day=? ORDER BY ts",(today(),)),
           logs=rows("SELECT * FROM audit ORDER BY id DESC LIMIT 20"))
