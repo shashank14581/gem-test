@@ -57,5 +57,53 @@ class TestERP(unittest.TestCase):
             self.assertEqual(next(x for x in data["fees"] if x["id"]==fid)["paid"],85000)
             with app.app_context(): self.assertEqual(db().execute("SELECT COUNT(*) FROM payments").fetchone()[0],1)
             self.assertEqual(principal.get("/school-logo").status_code,200)
+    def test_family_and_archive(self):
+        import app as module
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d, patch.object(module,"DB",d+"/family.sqlite"), patch.object(module,"DEMO",True), patch.dict(os.environ,{"DEMO_PASSWORD":"sample-password-123456"}), patch.dict(app.jinja_env.globals,{"local_demo":True}):
+            self.assertEqual(app.test_cli_runner().invoke(args=["init-db"]).exit_code,0)
+            self.assertEqual(app.test_cli_runner().invoke(args=["seed-demo"]).exit_code,0)
+            def sign_in(client,name,pw):
+                client.get("/login")
+                with client.session_transaction() as s: token=s["csrf"]
+                self.assertEqual(client.post("/login",data={"username":name,"password":pw,"csrf":token}).status_code,302)
+                self.assertEqual(client.get("/").status_code,200)
+            def post(client,url,data):
+                with client.session_transaction() as s: token=s["csrf"]
+                return client.post(url,data={**data,"csrf":token})
+            admin=app.test_client(); parent=app.test_client(); teacher=app.test_client()
+            sign_in(admin,"principal","test-password-123456")
+            sign_in(parent,"demo.parent","sample-password-123456")
+            sign_in(teacher,"demo.teacher","sample-password-123456")
+            visible=parent.get("/",headers={"Accept":"application/json"}).get_json()["fees"]
+            self.assertGreaterEqual(len({x["class"] for x in visible}),2)
+            ids=[str(x["id"]) for x in visible[:2]]
+            with app.app_context():
+                outsider=db().execute("SELECT f.id FROM fees f JOIN students s ON s.id=f.student_id WHERE s.parent_id IS NULL LIMIT 1").fetchone()[0]
+                uid=db().execute("SELECT id FROM users WHERE username='demo.teacher'").fetchone()[0]
+                sid=db().execute("SELECT id FROM students WHERE class='4'").fetchone()[0]
+            self.assertEqual(post(parent,"/family/checkout",{"fee_ids":[ids[0],str(outsider)]}).status_code,403)
+            self.assertEqual(post(parent,"/family/checkout",{"fee_ids":ids}).status_code,200)
+            with app.app_context(): oid=db().execute("SELECT id FROM family_orders").fetchone()[0]
+            for _ in range(2):
+                self.assertEqual(post(parent,"/family/confirm/"+oid,{}).status_code,302)
+            self.assertEqual(parent.get("/family/receipt/"+oid).status_code,200)
+            self.assertEqual(teacher.get("/api/fee-summary").status_code,403)
+            summary=admin.get("/api/fee-summary").get_json()["fees"]
+            self.assertEqual(sum(x["paid"] for x in summary),170000)
+            with app.app_context(): self.assertEqual(db().execute("SELECT COUNT(*) FROM payments").fetchone()[0],2)
+            self.assertEqual(post(admin,"/students/"+str(sid)+"/status",{"active":"0"}).status_code,302)
+            self.assertEqual(teacher.get("/",headers={"Accept":"application/json"}).get_json()["students"],[])
+            self.assertEqual(post(admin,"/students/"+str(sid)+"/status",{"active":"1"}).status_code,302)
+            self.assertEqual(len(teacher.get("/",headers={"Accept":"application/json"}).get_json()["students"]),1)
+            self.assertEqual(post(admin,"/users/"+str(uid)+"/status",{"active":"0"}).status_code,302)
+            self.assertEqual(teacher.get("/").status_code,302)
+            self.assertEqual(post(admin,"/users/"+str(uid)+"/status",{"active":"1"}).status_code,302)
+            self.assertEqual(teacher.get("/").status_code,302)
+            sign_in(teacher,"demo.teacher","sample-password-123456")
+            self.assertEqual(post(admin,"/users",{"role":"staff","username":"demo.staff","password":"sample-password-123456","name":"Sample Staff"}).status_code,302)
+            staff=app.test_client(); sign_in(staff,"demo.staff","sample-password-123456")
+            self.assertEqual(staff.get("/",headers={"Accept":"application/json"}).get_json()["students"],[])
 if __name__=="__main__": unittest.main()
+
 
