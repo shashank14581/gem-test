@@ -5,6 +5,8 @@ from functools import wraps
 from zoneinfo import ZoneInfo
 from pathlib import Path
 import requests
+import accounting
+from registers import install_registers
 from dotenv import load_dotenv
 from flask import Flask, g, session, request, redirect, url_for, abort, render_template, flash, send_file, jsonify, get_flashed_messages
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -75,6 +77,7 @@ def init_db():
     CREATE TABLE IF NOT EXISTS family_orders(id TEXT PRIMARY KEY,parent_id INTEGER NOT NULL REFERENCES users(id),amount INTEGER NOT NULL CHECK(amount>0),created TEXT NOT NULL,settled TEXT);
     CREATE TABLE IF NOT EXISTS family_items(order_id TEXT REFERENCES family_orders(id),fee_id INTEGER REFERENCES fees(id),amount INTEGER NOT NULL CHECK(amount>0),PRIMARY KEY(order_id,fee_id));
     """)
+    accounting.migrate(db())
     username=os.getenv("ADMIN_USERNAME","principal").lower()
     if not one("SELECT id FROM users WHERE username=?",(username,)):
         pw=os.getenv("ADMIN_PASSWORD","")
@@ -98,7 +101,7 @@ def seed_demo():
         db().execute("INSERT OR IGNORE INTO students(admission,name,class,parent_id) VALUES(?,?,?,?)",
           (admission,"Sample Student "+str(i),cls,parent if cls=="4" else None))
         sid=one("SELECT id FROM students WHERE admission=?",(admission,))["id"]
-        db().execute("INSERT OR IGNORE INTO fees(student_id,month,amount) VALUES(?,?,?)",(sid,today()[:7],85000))
+        db().execute("INSERT OR IGNORE INTO fees(student_id,month,amount,billed_class) VALUES(?,?,?,?)",(sid,today()[:7],85000,cls))
     db().execute("UPDATE students SET parent_id=? WHERE admission IN ('SAMPLE-004','SAMPLE-007') AND parent_id IS NULL",(parent,))
     db().commit()
     print("Demo seeded; teacher demo.teacher and parent demo.parent use DEMO_PASSWORD on first setup.")
@@ -142,6 +145,7 @@ def klass():
     if c not in CLASSES: abort(400)
     return c
 def money(s):
+    if not re.fullmatch(r"(?:[0-9]{1,7}(?:\.[0-9]{0,2})?|\.[0-9]{1,2})",str(s)): abort(400)
     try:
         v=Decimal(str(s))
         if not v.is_finite() or v<=0 or v>1000000 or v*100!=int(v*100): raise ValueError()
@@ -179,14 +183,15 @@ def home():
     role=g.user["role"]; data={}
     if role=="admin":
         data=dict(students=rows("SELECT s.*,a.status FROM students s LEFT JOIN attendance a ON a.student_id=s.id AND a.day=? ORDER BY s.class,s.name",(today(),)),users=rows("SELECT id,username,name,role,class,active,staff_type FROM users ORDER BY active DESC,name"),
-          fees=rows("SELECT f.*,s.name,s.class,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel IN ('CASH',CASE WHEN "+str(int(DEMO))+" THEN 'TEST' ELSE 'CASH' END)),0) paid FROM fees f JOIN students s ON s.id=f.student_id ORDER BY month DESC"),
+          fees=accounting.balances(db(),DEMO)[::-1],
           events=rows("SELECT e.id,e.ts,e.kind,e.photo IS NOT NULL has_photo,u.name FROM staff_events e JOIN users u ON u.id=e.user_id WHERE day=? ORDER BY ts",(today(),)),
           logs=rows("SELECT * FROM audit ORDER BY id DESC LIMIT 20"))
     elif role=="teacher":
         data=dict(students=rows("SELECT s.*,a.status FROM students s LEFT JOIN attendance a ON a.student_id=s.id AND a.day=? WHERE s.class=? AND s.active=1 ORDER BY name",(today(),g.user["class"])),
           events=rows("SELECT ts,kind FROM staff_events WHERE user_id=? AND day=?",(g.user["id"],today())))
     else:
-        data=dict(fees=rows("SELECT f.*,s.name,s.class,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel IN ('CASH',CASE WHEN "+str(int(DEMO))+" THEN 'TEST' ELSE 'CASH' END)),0) paid,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel='TEST'),0) tested FROM fees f JOIN students s ON s.id=f.student_id WHERE s.parent_id=? ORDER BY month DESC",(g.user["id"],)))
+        data=dict(fees=accounting.balances(db(),DEMO,"parent_id=?",(g.user["id"],))[::-1],
+                  students=rows("SELECT id,name,admission,class FROM students WHERE parent_id=? ORDER BY name",(g.user["id"],)))
     if request.accept_mimetypes.best=="application/json":
         return jsonify(role=role,name=g.user["name"],day=today(),classes=CLASSES,
             **{key:[dict(row) for row in value] for key,value in data.items()})
@@ -271,6 +276,9 @@ def staff():
                 if im.format not in ("JPEG","PNG") or im.width*im.height>3000000: abort(400)
                 im=im.convert("RGB"); im.thumbnail((640,640)); out=io.BytesIO(); im.save(out,"JPEG",quality=80); photo=out.getvalue()
         except (ValueError,IndexError,UnidentifiedImageError,OSError,Image.DecompressionBombError): abort(400)
+    db().execute("BEGIN IMMEDIATE")
+    if one("SELECT 1 FROM staff_marks WHERE user_id=? AND day=?",(uid,today())):
+        abort(409,"A leave or absence is already recorded. Ask the principal to review it.")
     if kind=="OUT" and not one("SELECT id FROM staff_events WHERE user_id=? AND day=? AND kind='IN'",(uid,today())): flash("Check in first"); return redirect(url_for("home"))
     try:
         db().execute("INSERT INTO staff_events(user_id,day,ts,kind,photo) VALUES(?,?,?,?,?)",(uid,today(),now(),kind,photo))
@@ -287,13 +295,20 @@ def photo(eid):
 @roles("admin")
 def fees():
     sid=field("student_id"); month=field("month",7); amount=money(field("amount"))
-    if not re.fullmatch(r"20[0-9]{2}-(0[1-9]|1[0-2])",month) or not one("SELECT id FROM students WHERE id=? AND active=1",(sid,)): abort(400)
+    head=request.form.get("head","Tuition")
+    db().execute("BEGIN IMMEDIATE")
+    student=one("SELECT class FROM students WHERE id=? AND active=1",(sid,))
+    if not re.fullmatch(r"20[0-9]{2}-(0[1-9]|1[0-2])",month) or not student or head not in accounting.HEADS: abort(400)
+    if head=="Conveyance":
+        plan=accounting.plan_for(db(),sid,month)
+        if not plan or plan["transport"]!=amount: abort(400,"Check the student's pickup/drop plan and rate.")
     try:
-        db().execute("INSERT INTO fees(student_id,month,amount) VALUES(?,?,?)",(sid,month,amount)); audit("create fee",sid); db().commit()
+        db().execute("INSERT INTO fees(student_id,month,amount,head,billed_class) VALUES(?,?,?,?,?)",(sid,month,amount,head,student["class"])); audit("create fee",sid); db().commit()
     except sqlite3.IntegrityError: db().rollback(); flash("Invoice already exists")
     return redirect(url_for("home"))
 def fee_access(fid):
-    f=one("SELECT f.*,s.parent_id,s.name FROM fees f JOIN students s ON s.id=f.student_id WHERE f.id=?",(fid,))
+    invoices=accounting.balances(db(),DEMO,"id=?",(fid,))
+    f=invoices[0] if invoices else None
     if not f: abort(404)
     if g.user["role"]!="admin" and f["parent_id"]!=g.user["id"]: abort(403)
     return f
@@ -301,7 +316,7 @@ def fee_access(fid):
 @roles("admin")
 def cash(fid):
     db().execute("BEGIN IMMEDIATE"); f=fee_access(fid)
-    paid=one("SELECT COALESCE(SUM(amount),0) n FROM payments WHERE fee_id=? AND channel IN ('CASH',CASE WHEN "+str(int(DEMO))+" THEN 'TEST' ELSE 'CASH' END)",(fid,))["n"]
+    paid=f["paid"]
     amount=money(field("amount"))
     if amount>f["amount"]-paid: db().rollback(); abort(400)
     db().execute("INSERT INTO payments(fee_id,amount,channel,reference,ts) VALUES(?,?,?,?,?)",(fid,amount,"CASH","SV-"+secrets.token_hex(12),now()))
@@ -310,7 +325,7 @@ def cash(fid):
 @roles("admin","parent")
 def receipt(fid):
     fee=fee_access(fid)
-    payments=rows("SELECT * FROM payments WHERE fee_id=? ORDER BY id",(fid,))
+    payments=rows("SELECT reference,amount,channel,ts,receipt,id,fee_id FROM ledger_entries WHERE fee_id=? ORDER BY id",(fid,))
     if request.accept_mimetypes.best=="application/json":
         return jsonify(fee=dict(fee),payments=[dict(p) for p in payments])
     return render_template("page.html",view="receipt",fee=fee,payments=payments)
@@ -323,29 +338,27 @@ def cf(method,path,**kw):
 @app.post("/checkout/<int:fid>")
 @roles("parent")
 def checkout(fid):
-    f=fee_access(fid)
+    if DEMO: db().execute("BEGIN IMMEDIATE")
+    f,due=invoice_due(fid)
     if DEMO:
-        db().execute("BEGIN IMMEDIATE")
-        paid=one("SELECT COALESCE(SUM(amount),0) n FROM payments WHERE fee_id=? AND channel IN ('CASH','TEST')",(fid,))["n"]
-        due=f["amount"]-paid
         if due<=0:
             db().rollback(); flash("Demo invoice already settled"); return redirect(url_for("home"))
         oid="local_"+secrets.token_hex(16)
         db().execute("INSERT INTO orders(id,fee_id,amount) VALUES(?,?,?)",(oid,fid,due))
         db().commit()
         return render_template("page.html",view="local_checkout",order_id=oid,amount=due,fee=f)
+    if due<=0: abort(409)
     base=os.getenv("PUBLIC_BASE_URL","").rstrip("/")
     if not base.startswith("https://"): abort(503)
     oid="sv_"+secrets.token_hex(16)
-    db().execute("INSERT INTO orders(id,fee_id,amount) VALUES(?,?,?)",(oid,fid,f["amount"])); db().commit()
-    result=cf("POST","/orders",json={"order_id":oid,"order_amount":f["amount"]/100,"order_currency":"INR","customer_details":{"customer_id":"parent_"+str(g.user["id"]),"customer_phone":g.user["phone"]},"order_meta":{"return_url":base+"/receipt/"+str(fid),"notify_url":base+"/webhook/cashfree"}})
+    db().execute("INSERT INTO orders(id,fee_id,amount) VALUES(?,?,?)",(oid,fid,due)); db().commit()
+    result=cf("POST","/orders",json={"order_id":oid,"order_amount":due/100,"order_currency":"INR","customer_details":{"customer_id":"parent_"+str(g.user["id"]),"customer_phone":g.user["phone"]},"order_meta":{"return_url":base+"/receipt/"+str(fid),"notify_url":base+"/webhook/cashfree"}})
     if not result.get("payment_session_id"): abort(502)
     db().execute("UPDATE orders SET session_id=? WHERE id=?",(result["payment_session_id"],oid)); db().commit()
     return render_template("page.html",view="checkout",payment_session=result["payment_session_id"])
 def invoice_due(fid):
     f=fee_access(fid)
-    paid=one("SELECT COALESCE(SUM(amount),0) n FROM payments WHERE fee_id=? AND channel IN ('CASH','TEST')",(fid,))["n"]
-    return f,f["amount"]-paid
+    return f,f["amount"]-f["paid"]
 @app.post("/family/checkout")
 @roles("parent")
 def family_checkout():
@@ -359,7 +372,7 @@ def family_checkout():
     for fid in ids:
         f,due=invoice_due(fid)
         if due<=0: abort(409)
-        items.append(dict(id=fid,name=f["name"],month=f["month"],amount=due))
+        items.append(dict(id=fid,name=f["name"],month=f["month"],head=f["head"],amount=due))
     oid="family_"+secrets.token_hex(16)
     total=sum(x["amount"] for x in items)
     db().execute("INSERT INTO family_orders(id,parent_id,amount,created) VALUES(?,?,?,?)",(oid,g.user["id"],total,now()))
@@ -394,13 +407,14 @@ def family_receipt(oid):
     order=one("SELECT * FROM family_orders WHERE id=? AND settled IS NOT NULL",(oid,))
     if not order: abort(404)
     if g.user["role"]=="parent" and order["parent_id"]!=g.user["id"]: abort(403)
-    items=rows("SELECT i.*,s.name,s.class,f.month FROM family_items i JOIN fees f ON f.id=i.fee_id JOIN students s ON s.id=f.student_id WHERE i.order_id=?",(oid,))
+    items=rows("SELECT i.*,s.name,f.billed_class AS class,f.month,f.head,s.parent_id FROM family_items i JOIN fees f ON f.id=i.fee_id JOIN students s ON s.id=f.student_id WHERE i.order_id=?",(oid,))
+    if g.user["role"]=="parent" and any(i["parent_id"]!=g.user["id"] for i in items): abort(403)
     return render_template("page.html",view="family_receipt",order=order,items=items)
 @app.get("/api/fee-summary")
 @roles("admin")
 def fee_summary():
-    result=rows("SELECT f.id, f.amount,COALESCE((SELECT SUM(p.amount) FROM payments p WHERE p.fee_id=f.id AND p.channel IN ('CASH',CASE WHEN ? THEN 'TEST' ELSE 'CASH' END)),0) paid FROM fees f",(int(DEMO),))
-    return jsonify(fees=[dict(r) for r in result])
+    return jsonify(fees=[dict(id=r["id"],amount=r["amount"],paid=r["paid"])
+                         for r in accounting.balances(db(),DEMO)])
 @app.post("/demo/confirm/<oid>")
 @roles("parent")
 def demo_confirm(oid):
@@ -412,7 +426,7 @@ def demo_confirm(oid):
     ref="DEMO-"+oid
     if one("SELECT id FROM payments WHERE reference=?",(ref,)):
         db().rollback(); return redirect(url_for("receipt",fid=f["id"]))
-    paid=one("SELECT COALESCE(SUM(amount),0) n FROM payments WHERE fee_id=? AND channel IN ('CASH','TEST')",(f["id"],))["n"]
+    paid=f["paid"]
     if order["amount"]!=f["amount"]-paid:
         db().rollback(); flash("Balance changed; start a new demo payment"); return redirect(url_for("home"))
     db().execute("INSERT INTO payments(fee_id,amount,channel,reference,ts) VALUES(?,?,?,?,?)",
@@ -445,3 +459,5 @@ def cashfree_webhook():
 def purge_photos():
     cutoff=(datetime.now(TZ).date()-timedelta(days=30)).isoformat()
     db().execute("UPDATE staff_events SET photo=NULL WHERE day<?",(cutoff,)); db().commit()
+
+install_registers(app)

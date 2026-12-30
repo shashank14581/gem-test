@@ -1,0 +1,209 @@
+{% extends "page.html" %}
+{% macro amount_input(field, label) %}
+<label>{{label}} (₹)<input name="{{field}}" value="{{request.form.get(field,'')}}" required type="number" min="0.01" max="1000000" step="0.01" inputmode="decimal"></label>
+{% endmacro %}
+{% macro plan() %}
+<div class="fields">
+  {{amount_input('tuition','Monthly tuition')}}
+  <label>School pickup/drop
+    <select name="rider" id="rider" required><option value="no">No</option><option value="yes" {% if request.form.get('rider')=='yes' %}selected{% endif %}>Yes</option></select>
+  </label>
+  <label data-transport>Route or stop<input name="route" value="{{request.form.get('route','')}}" maxlength="80"></label>
+  <label data-transport>Monthly conveyance (₹)<input name="transport" value="{{request.form.get('transport','')}}" type="number" step="0.01" min="0.01" max="1000000" inputmode="decimal"></label>
+</div>
+{% endmacro %}
+{% macro student_picker(name, include_archived=false) %}
+<label>Student
+<select name="{{name}}" required>
+  <option value="">Choose a student</option>
+  {% for s in students if s.active or include_archived %}
+  <option value="{{s.id}}" {% if selected and s.id==selected.id %}selected{% endif %}>{{s.name}} · {{s.class}} · {{s.admission}}{{' (archived)' if not s.active}}</option>
+  {% endfor %}
+</select></label>
+{% endmacro %}
+{% macro session_picker(with_class=false) %}
+<form method="get" class="filter no-print">
+  {% if with_class %}<label>Class<select name="class">{% for c in classes %}<option {% if c==cls %}selected{% endif %}>{{c}}</option>{% endfor %}</select></label>{% endif %}
+  <label>Session starting April<input type="number" min="1999" max="2099" name="year" value="{{year}}" required></label>
+  <button>Show session</button><button type="button" data-print>Print</button>
+</form>
+{% endmacro %}
+{% macro summary(label, total) %}<article>{{label}}<strong>{{total|rupee}}</strong></article>{% endmacro %}
+{% macro receipt_link(p) %}<a class="ref" href="/collections/{{p.receipt}}">{{p.receipt}}</a>{% endmacro %}
+{% block content %}
+<script src="/static/registers.js" defer></script>
+{% if view=='admissions' %}
+<h1>Admit a student</h1>
+<form method="post" class="register-form">
+  {{csrf()}}<input type="hidden" name="phase" value="review">
+  <section id="student-info"><h2>Student details</h2>
+    <div class="fields">
+      <label>Admission ID<input name="admission" value="{{request.form.get('admission','')}}" required maxlength="40"></label>
+      <label>Student name<input name="name" value="{{request.form.get('name','')}}" required maxlength="100"></label>
+      <label>Class<select name="class">{% for c in classes %}<option {% if c==request.form.get('class') %}selected{% endif %}>{{c}}</option>{% endfor %}</select></label>
+      <label>Parent account<select name="parent_id"><option value="">Link later</option>{% for u in parents %}<option value="{{u.id}}" {% if u.id==request.form.get('parent_id')|int %}selected{% endif %}>{{u.name}} ({{u.username}})</option>{% endfor %}</select></label>
+    </div>
+    <p>Use the same parent account for siblings. <a href="/#accounts">Create a parent account</a></p>
+  </section>
+  <section id="advance"><h2>First three months</h2>
+    <div class="filter"><label>First billing month<input type="month" name="start" value="{{request.form.get('start', day[:7])}}" min="2000-01" max="2099-10" required></label><strong id="periods"></strong></div>
+    {{plan()}}
+  </section>
+  <section id="one-time"><h2>Charged once at admission</h2>
+    <div class="fields">{{amount_input("card","I-card")}}{{amount_input("kit","Tie + belt")}}{{amount_input("exam","Exam fee")}}</div>
+  </section>
+  <div class="actions"><output id="admission-total" aria-live="polite"></output><button class="primary">Review charges</button></div>
+</form>
+{% elif view=='review' %}
+<h1>Review admission</h1>
+<section>
+  <h2>{{details.name}} · {{details.admission}} · Class {{details['class']}}</h2>
+  <p>{{guardian.name ~ ' (' ~ guardian.username ~ ')' if guardian else 'No parent account linked'}} · {{'Pickup/drop · ' ~ details.route if details.rider=='yes' else 'No school transport'}}</p>
+  <table><thead><tr><th>Month</th><th>Fee type</th><th class="num">Charge</th></tr></thead>
+    {% for period, head, amount in lines|sort(attribute=0) %}<tr><td>{{period}}</td><td>{{head}}</td><td class="num">{{amount|rupee}}</td></tr>{% endfor %}
+    <tfoot><tr><th colspan="2">Total due at admission</th><th class="num">{{total|rupee}}</th></tr></tfoot>
+  </table>
+  <p>Saving issues these charges. Enter the payment on the next screen.</p>
+  <form method="post" class="actions">{{csrf()}}
+    {% for k,v in details.items() %}<input type="hidden" name="{{k}}" value="{{v}}">{% endfor %}
+    <button name="phase" value="edit">Edit details</button><button name="phase" value="issue" class="primary">Save admission and continue</button>
+  </form>
+</section>
+{% elif view=='billing' %}
+<h1>Monthly billing</h1>
+<section id="monthly"><h2>Issue tuition and conveyance</h2>
+  <p>Only active students with a rate plan are billed. Existing charges, including the three advance months, are preserved.</p>
+  <form method="post" class="fields">{{csrf()}}<input type="hidden" name="action" value="issue">
+    <label>Class{{classes_select()}}</label><label>Billing month<input type="month" name="month" value="{{day[:7]}}" required></label>
+    <button class="primary">Issue missing charges</button>
+  </form>
+</section>
+<section id="plan"><h2>Set or change rates</h2>
+  <form method="post">{{csrf()}}<input type="hidden" name="action" value="plan">
+    <div class="fields">{{student_picker("student_id")}}<label>First unbilled month<input type="month" name="month" required></label></div>
+    {{plan()}}<div class="actions"><button>Save plan</button></div>
+  </form>
+  <div class="scroll"><table><tr><th>Student</th><th>Class</th><th>From</th><th>Tuition</th><th>Route</th><th>Conveyance</th></tr>
+  {% for p in plans %}<tr><td>{{p.name}} · {{p.admission}}</td><td>{{p.class}}</td><td>{{p.effective}}</td><td>{{p.tuition|rupee}}</td><td>{{p.route or '—'}}</td><td>{{p.transport|rupee}}</td></tr>
+  {% else %}<tr><td colspan="6">No rate plans yet.</td></tr>{% endfor %}</table></div>
+</section>
+{% elif view=='collect' %}
+<h1>Collect fees</h1>
+<form method="get" class="filter">{{student_picker("sid",true)}}<button>Show family dues</button></form>
+{% if selected %}
+<section id="allocations"><h2>{{selected.name}} · {{selected.admission}} · Class {{selected.class}}</h2>
+  <a href="/fee-card/{{selected.id}}">View fee card</a>
+  {% if due %}
+  <form method="post" id="collection-form">
+    {{csrf()}}<input type="hidden" name="sid" value="{{selected.id}}"><input type="hidden" name="token" value="{{token}}">
+    <div class="actions"><button type="button" data-fill="{{selected.id}}">Fill this student’s dues</button><button type="button" data-fill="all">Fill all dues</button><button type="button" data-fill="">Clear</button></div>
+    <div class="scroll split"><table><tr><th>Student</th><th>Month</th><th>Fee type</th><th class="num">Due</th><th>Allocate (₹)</th></tr>
+    {% for f in due %}<tr><td class="child">{{f.name}} · {{f.class}}<small>{{f.admission}}</small></td><td class="month">{{f.month}}</td><td class="head">{{f.head}}</td><td class="num">{{(f.amount-f.paid)|rupee}}</td>
+      <td data-input><input type="number" min="0.01" max="{{(f.amount-f.paid)/100}}" step="0.01" inputmode="decimal" name="pay_{{f.id}}" data-student="{{f.student_id}}" aria-label="{{f.name}} {{f.month}} {{f.head}}" placeholder="—"></td></tr>{% endfor %}</table></div>
+    <div class="fields">
+      {{amount_input("amount","Amount received")}}
+      <label>Method<select name="channel" id="method"><option value="CASH">Cash</option><option value="UPI">UPI · manually verified</option></select></label>
+      <label data-upi>UPI transaction reference<input name="upi_reference" minlength="6" maxlength="40" pattern="[A-Za-z0-9]{6,40}" autocomplete="off"></label>
+    </div>
+    <label class="check" data-upi><input type="checkbox" name="verified" value="yes">I matched the amount and reference to a credit in the school bank account.</label>
+    <div class="actions"><output id="allocated" aria-live="polite"></output><button class="primary">Post and issue receipt</button></div>
+  </form>
+  {% else %}<p>No outstanding charges for this family.</p>{% endif %}
+</section>
+{% endif %}
+{% elif view=='payment' %}
+<h1>Fee receipt</h1>
+<section>
+  <h2 class="ref">{{code}}</h2>
+  <p>{{items[0].ts[:10]}} · {{items[0].ts[11:16]}} IST · {{items[0].channel}}{% if record %} · Received by {{record.name}}{% endif %}</p>
+  {% if local_demo %}<p class="notice">Demo receipt · No real payment</p>{% endif %}
+  <div class="scroll"><table><tr><th>Student</th><th>Class</th><th>Month</th><th>Fee type</th><th class="num">Paid</th></tr>
+  {% for i in items %}<tr><td><a href="/fee-card/{{i.student_id}}?year={{session_start(i.month)}}">{{i.name}} · {{i.admission}}</a></td><td>{{i.class}}</td><td>{{i.month}}</td><td>{{i.head}}</td><td class="num">{{i.amount|rupee}}</td></tr>{% endfor %}
+  <tfoot><tr><th colspan="4">Total received</th><th class="num">{{items|sum(attribute="amount")|rupee}}</th></tr></tfoot></table></div>
+  <div class="actions no-print"><a href="/">Back to portal</a><button data-print>Print receipt</button></div>
+</section>
+{% elif view=='daybook' %}
+<h1>Daily collections · {{selected_day}}</h1>
+<form method="get" class="filter no-print"><label>Collection date (IST)<input type="date" name="date" value="{{selected_day}}" required></label><button>Show day</button><button type="button" data-print>Print</button></form>
+<div class="stats">
+  <article>Receipts<strong>{{groups|length}}</strong></article>
+  {{summary("Cash",totals["CASH"])}}{{summary("Verified UPI",totals["UPI"])}}
+  {% if local_demo %}{{summary("Simulated",totals["TEST"])}}{% endif %}
+  {{summary("Day total",totals.values()|sum)}}
+</div>
+<section class="scroll diary">
+  <table><thead><tr><th>Time</th><th>Receipt</th><th>Method</th><th>Student and allocation</th><th class="num">Received</th></tr></thead>
+  {% for code, group in groups.items() %}
+  <tr><td class="time">{{group[0].ts[11:16]}}</td><td class="receipt">{{receipt_link(group[0])}}</td>
+    <td class="channel">{{group[0].channel}}{% if group[0].upi_reference %}<small class="no-print ref">{{group[0].upi_reference}}</small>{% endif %}</td>
+    <td class="details">{% for p in group %}<div>{{p.name}} · {{p.class}} · {{p.month}} · {{p.head}} · {{p.amount|rupee}}</div>{% endfor %}</td>
+    <td class="num">{{group|sum(attribute="amount")|rupee}}</td></tr>
+  {% else %}<tr><td class="details" colspan="5">No collections recorded for this date.</td></tr>{% endfor %}</table>
+</section>
+{% elif view=='card' %}
+<h1>Fee card · शुल्क विवरण</h1>
+{{session_picker()}}
+<section class="card-paper">
+  <h2>{{child.name}} · {{child.admission}} · April {{year}} – March {{year+1}}</h2>
+  {% set billed=charges|sum(attribute='amount') %}{% set paid=charges|sum(attribute='paid') %}
+  <div class="stats">{{summary("Session charges",billed)}}{{summary("Payments applied",paid)}}{{summary("Session balance",billed-paid)}}{{summary("All sessions due",earlier+later+billed-paid)}}</div>
+  {% if earlier or later %}<p>Unpaid from earlier sessions {{earlier|rupee}} · Unpaid in later sessions {{later|rupee}}</p>{% endif %}
+  <div class="scroll"><table>
+    <thead><tr><th>Month</th><th>Class</th><th>Charge</th><th class="num">Billed</th><th>Date · Receipt · Paid</th><th class="num">Balance</th></tr></thead>
+    {% for f in charges %}
+    <tr><td>{{f.month}}</td><td>{{f.class}}</td><td>{{f.head}}</td><td class="num">{{f.amount|rupee}}</td>
+      <td>{% for p in entries[f.id] %}<div>{{p.ts[:10]}} · {{receipt_link(p)}} · {{p.amount|rupee}}</div>{% else %}—{% endfor %}</td>
+      <td class="num">{{(f.amount-f.paid)|rupee}}</td></tr>
+    {% else %}<tr><td colspan="6">No charges for this session.</td></tr>{% endfor %}
+  </table></div>
+  <div class="actions no-print"><a href="/">Back to portal</a>{% if g.user.role=='admin' %}<a href="/collect?sid={{child.id}}">Collect fees</a>{% endif %}</div>
+</section>
+{% elif view=='class' %}
+<h1>Class {{cls}} · April {{year}} – March {{year+1}}</h1>
+{{session_picker(true)}}
+<div class="stats">{{summary("Applied to this class",matrix|sum(attribute='paid'))}}{{summary("Session balance",matrix|sum(attribute='due'))}}</div>
+<section class="wide">
+  <p>Each month shows paid above outstanding. A dash means no bill. Select a student for payment dates and receipt numbers.</p>
+  <div class="scroll"><table class="matrix"><thead><tr><th>Student</th>
+  {% for m in periods %}<th>{{month_names[m[5:]|int]}}</th>{% endfor %}<th>Balance</th></tr></thead>
+  {% for row in matrix %}<tr><th><a href="/fee-card/{{row.child.id}}?year={{year}}">{{row.child.name}}</a><small>{{row.child.admission}}</small></th>
+    {% for m in periods %}{% set cell=row.cells.get(m) %}<td>{% if cell %}<span class="paid">{{cell.paid|rupee}}</span><small>{{cell.due|rupee}}</small>{% else %}—{% endif %}</td>{% endfor %}
+    <td>{{row.due|rupee}}</td></tr>
+  {% else %}<tr><td colspan="14">No students or fees for this class.</td></tr>{% endfor %}</table></div>
+</section>
+{% elif view=='staff' %}
+<h1>Staff register · {{month}}</h1>
+<form class="filter no-print" method="get"><label>Month<input type="month" name="month" value="{{month}}" required></label><button>Show month</button><button type="button" data-print>Print</button></form>
+<section class="wide">
+  <p>Arrival and departure in IST. A dash means unmarked. Shaded dates are closed.</p>
+  {% for d in closed if closed[d]!='Sunday' %}<p>{{d}} · {{closed[d]}}</p>{% endfor %}
+  {% for half in [days[:16],days[16:]] %}
+  <div class="scroll"><table class="matrix staff-grid">
+    <thead><tr><th>Staff</th>{% for d in half %}<th class="{{'closed' if d.isoformat() in closed}}" title="{{closed.get(d.isoformat(),'')}}">{{d.day}}<small>{{d.strftime('%a')}}</small></th>{% endfor %}</tr></thead>
+    {% for person, history, current, cumulative in people %}<tr><th>{{person.name}}<small>{{person.staff_type}}</small></th>
+      {% for d in half %}{% set key=d.isoformat() %}<td class="{{'closed' if key in closed}}">{{history.get(key,'Closed' if key in closed else '—')}}</td>{% endfor %}
+    </tr>{% else %}<tr><td colspan="{{half|length+1}}">No staff records.</td></tr>{% endfor %}
+  </table></div>
+  {% endfor %}
+  <h2>Month / session totals</h2><p>Recorded days for {{month}} and {{start}} through {{end}}. Includes scheduled leave.</p>
+  <div class="scroll"><table><tr><th>Staff</th><th>Present</th>{% for kind in marks %}<th>{{kind}}</th>{% endfor %}</tr>
+    {% for person, history, current, cumulative in people %}<tr><td>{{person.name}}</td>
+      {% for kind in ['Present']+marks|list %}<td>{{current[kind]}} / {{cumulative[kind]}}</td>{% endfor %}</tr>{% endfor %}
+  </table></div>
+</section>
+<section id="leave" class="no-print"><h2>Leave and absence</h2>
+  <form method="post" class="fields">{{csrf()}}
+    <label>Staff<select name="user_id" required>{% for u, history, current, cumulative in people if u.active %}<option value="{{u.id}}">{{u.name}}</option>{% endfor %}</select></label>
+    <label>Date<input name="day" type="date" value="{{day}}" required></label>
+    <label>Mark<select name="kind">{% for kind in marks %}<option>{{kind}}</option>{% endfor %}<option>Clear</option></select></label><button>Save mark</button>
+  </form>
+</section>
+<section id="closures" class="no-print"><h2>School holidays</h2>
+  <form method="post" class="fields">{{csrf()}}
+    <label>Date<input name="day" type="date" value="{{day}}" required></label>
+    <label>Holiday name<input name="reason" maxlength="120"></label>
+    <button name="kind" value="Holiday">Set holiday</button><button name="kind" value="Reopen">Remove holiday</button>
+  </form>
+</section>
+{% endif %}
+{% endblock %}
